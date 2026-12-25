@@ -1,8 +1,7 @@
-﻿// AudioToggle - tap Ctrl+Win to pick the default Windows sound output device.
+﻿// AudioToggle - press Ctrl+Win+A to pick the default Windows sound output device.
 // Build with build.cmd (uses the C# 5 compiler that ships with Windows).
 using System;
 using System.Collections.Generic;
-using System.ComponentModel;
 using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.Drawing.Text;
@@ -15,7 +14,7 @@ using System.Windows.Forms;
 using Microsoft.Win32;
 
 [assembly: AssemblyTitle("AudioToggle")]
-[assembly: AssemblyVersion("1.0.0.0")]
+[assembly: AssemblyVersion("1.1.0.0")]
 
 namespace AudioToggle
 {
@@ -38,8 +37,9 @@ namespace AudioToggle
                 using (var popup = new PopupForm())
                 using (var tray = new Tray(popup))
                 {
-                    IntPtr handle = popup.Handle; // create it now so BeginInvoke works
-                    KeyboardHook.Start(popup);
+                    if (!popup.RegisterShortcut())
+                        MessageBox.Show("Another program is already using Ctrl+Win+A, so the shortcut won't work.\n" +
+                            "You can still click the tray icon to switch devices.", "AudioToggle");
                     Application.Run();
                 }
                 GC.KeepAlive(mutex);
@@ -258,119 +258,6 @@ namespace AudioToggle
         }
     }
 
-    // ------------------------------------------------------------- Keyboard
-
-    // A low-level hook is needed because RegisterHotKey cannot bind a
-    // modifiers-only combination. It fires when the chord is released with no
-    // other key pressed, so Ctrl+Win+Arrow, Ctrl+Win+D etc. keep working.
-    static class KeyboardHook
-    {
-        const int WH_KEYBOARD_LL = 13;
-        const int WM_KEYDOWN = 0x100, WM_SYSKEYDOWN = 0x104;
-        const int VK_SHIFT = 0x10, VK_CONTROL = 0x11, VK_MENU = 0x12;
-        const int VK_LWIN = 0x5B, VK_RWIN = 0x5C, VK_LCONTROL = 0xA2, VK_RCONTROL = 0xA3;
-        const byte VK_UNASSIGNED = 0xE8;
-        const int KEYEVENTF_KEYUP = 2;
-
-        static PopupForm popup;
-        static HookProc proc; // keep a reference so it isn't garbage collected
-        static IntPtr hook;
-        static bool armed;
-
-        public static void Start(PopupForm target)
-        {
-            popup = target;
-            // Own thread, so a slow audio call can never delay typing.
-            var thread = new Thread(() =>
-            {
-                proc = Callback;
-                hook = SetWindowsHookEx(WH_KEYBOARD_LL, proc, GetModuleHandle(null), 0);
-                if (hook == IntPtr.Zero)
-                {
-                    MessageBox.Show("Could not register the Ctrl+Win shortcut: " +
-                        new Win32Exception(Marshal.GetLastWin32Error()).Message, "AudioToggle");
-                    return;
-                }
-                Application.Run();
-            });
-            thread.IsBackground = true;
-            thread.Priority = ThreadPriority.AboveNormal;
-            thread.Start();
-        }
-
-        static IntPtr Callback(int code, IntPtr message, IntPtr data)
-        {
-            if (code >= 0)
-            {
-                int vk = Marshal.ReadInt32(data);
-                bool down = (int)message == WM_KEYDOWN || (int)message == WM_SYSKEYDOWN;
-                if (vk != VK_UNASSIGNED && Handle(vk, down)) return (IntPtr)1;
-            }
-            return CallNextHookEx(hook, code, message, data);
-        }
-
-        // Returns true to swallow the key.
-        static bool Handle(int vk, bool down)
-        {
-            bool isCtrl = vk == VK_LCONTROL || vk == VK_RCONTROL;
-            bool isWin = vk == VK_LWIN || vk == VK_RWIN;
-
-            if (isCtrl || isWin)
-            {
-                if (down)
-                {
-                    // The key state is updated after this hook runs, so "already down" means auto-repeat.
-                    if (IsDown(vk)) return false;
-                    bool otherHalfDown = isCtrl ? WinDown() : IsDown(VK_CONTROL);
-                    armed = otherHalfDown && !IsDown(VK_SHIFT) && !IsDown(VK_MENU);
-                }
-                else if (armed)
-                {
-                    armed = false;
-                    // A dummy key press stops Windows opening the Start menu when Win is released.
-                    keybd_event(VK_UNASSIGNED, 0, 0, UIntPtr.Zero);
-                    keybd_event(VK_UNASSIGNED, 0, KEYEVENTF_KEYUP, UIntPtr.Zero);
-                    Post(popup.OnHotkey);
-                }
-                return false;
-            }
-
-            if (!down) return false;
-            armed = false;
-
-            if (!popup.IsOpen || IsDown(VK_CONTROL) || IsDown(VK_MENU) || WinDown()) return false;
-            switch ((Keys)vk)
-            {
-                case Keys.Up: Post(() => popup.MoveSelection(-1)); return true;
-                case Keys.Down: Post(() => popup.MoveSelection(1)); return true;
-                case Keys.Enter: Post(popup.ApplySelection); return true;
-                case Keys.Escape: Post(popup.ClosePopup); return true;
-                default: return false;
-            }
-        }
-
-        static void Post(Action action)
-        {
-            try { popup.BeginInvoke(action); }
-            catch (InvalidOperationException) { } // shutting down
-        }
-
-        static bool WinDown() { return IsDown(VK_LWIN) || IsDown(VK_RWIN); }
-        static bool IsDown(int vk) { return GetAsyncKeyState(vk) < 0; }
-
-        delegate IntPtr HookProc(int code, IntPtr message, IntPtr data);
-        [DllImport("user32.dll", SetLastError = true)]
-        static extern IntPtr SetWindowsHookEx(int id, HookProc proc, IntPtr module, uint threadId);
-        [DllImport("user32.dll")]
-        static extern IntPtr CallNextHookEx(IntPtr hook, int code, IntPtr message, IntPtr data);
-        [DllImport("user32.dll")]
-        static extern short GetAsyncKeyState(int vk);
-        [DllImport("user32.dll")]
-        static extern void keybd_event(byte vk, byte scan, int flags, UIntPtr extra);
-        [DllImport("kernel32.dll", CharSet = CharSet.Unicode)]
-        static extern IntPtr GetModuleHandle(string name);
-    }
-
     // ---------------------------------------------------------------- Popup
 
     // Never takes focus, so it doesn't interrupt games or typing.
@@ -402,7 +289,7 @@ namespace AudioToggle
         int lastActivity;
         string error;
         Point lastMouse;
-        volatile bool isOpen;
+        bool isOpen;
 
         public bool IsOpen { get { return isOpen; } }
 
@@ -434,10 +321,55 @@ namespace AudioToggle
             }
         }
 
+        const int WM_HOTKEY = 0x312;
+        const int MOD_CONTROL = 2, MOD_WIN = 8, MOD_NOREPEAT = 0x4000;
+        const int ShortcutId = 1;
+        static readonly Keys[] NavigationKeys = { Keys.Up, Keys.Down, Keys.Enter, Keys.Escape };
+
+        public bool RegisterShortcut()
+        {
+            return RegisterHotKey(Handle, ShortcutId, MOD_CONTROL | MOD_WIN | MOD_NOREPEAT, (int)Keys.A);
+        }
+
+        // The popup never has focus, so it borrows these keys only while it is open.
+        void BorrowNavigationKeys(bool borrow)
+        {
+            foreach (var key in NavigationKeys)
+            {
+                UnregisterHotKey(Handle, (int)key);
+                if (borrow) RegisterHotKey(Handle, (int)key, 0, (int)key);
+            }
+        }
+
+        protected override void WndProc(ref Message m)
+        {
+            if (m.Msg == WM_HOTKEY)
+            {
+                int id = (int)m.WParam;
+                if (id == ShortcutId) OnHotkey();
+                else if (isOpen)
+                {
+                    switch ((Keys)id)
+                    {
+                        case Keys.Up: MoveSelection(-1); break;
+                        case Keys.Down: MoveSelection(1); break;
+                        case Keys.Enter: ApplySelection(); break;
+                        case Keys.Escape: ClosePopup(); break;
+                    }
+                }
+            }
+            base.WndProc(ref m);
+        }
+
+        [DllImport("user32.dll")]
+        static extern bool RegisterHotKey(IntPtr window, int id, int modifiers, int vk);
+        [DllImport("user32.dll")]
+        static extern bool UnregisterHotKey(IntPtr window, int id);
+
         int S(int value) { return (int)Math.Round(value * scale); }
 
-        // With favorites: every tap switches to the next favorite, and the popup just confirms it.
-        // Without: the first tap opens the popup, and tapping again switches to the next device.
+        // With favorites: every press switches to the next favorite, and the popup just confirms it.
+        // Without: the first press opens the popup, and pressing again switches to the next device.
         public void OnHotkey()
         {
             bool wasOpen = isOpen;
@@ -489,6 +421,7 @@ namespace AudioToggle
             Touch();
             isOpen = true;
             Show();
+            BorrowNavigationKeys(true);
             Invalidate();
             timer.Start();
         }
@@ -512,6 +445,7 @@ namespace AudioToggle
         {
             isOpen = false;
             timer.Stop();
+            BorrowNavigationKeys(false);
             Hide();
         }
 
@@ -678,7 +612,7 @@ namespace AudioToggle
         public Tray(PopupForm popup)
         {
             menu.Opening += (s, e) => { Rebuild(); e.Cancel = false; };
-            icon.Text = "AudioToggle (Ctrl+Win)";
+            icon.Text = "AudioToggle (Ctrl+Win+A)";
             icon.Icon = CreateIcon();
             icon.ContextMenuStrip = menu;
             icon.MouseClick += (s, e) => { if (e.Button == MouseButtons.Left) popup.Open(); };

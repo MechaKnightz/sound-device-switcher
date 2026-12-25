@@ -1,6 +1,6 @@
 # Sound Device Switcher
 
-Tap **Ctrl + Win** to switch the default sound output device on Windows.
+Press **Ctrl + Win + A** to switch the default sound output device on Windows.
 
 It changes both the main playback device and the default communications device, so call apps set to use the Windows default can follow along. It is one small `.exe` with nothing to install.
 
@@ -20,20 +20,18 @@ The file is not code-signed, so Windows SmartScreen may warn about an unknown pu
 
 | Action | Result |
 |---|---|
-| Tap Ctrl + Win, with favorites | Switches to the next favorite |
-| Tap Ctrl + Win, without favorites | Opens the list; tap again for the next device |
+| Ctrl + Win + A, with favorites | Switches to the next favorite |
+| Ctrl + Win + A, without favorites | Opens the list; press again for the next device |
 | Click a device, or ↑ / ↓ then Enter | Switches to that device |
 | Click a star | Adds or removes a favorite |
 | Esc, or click elsewhere | Closes the popup |
 | Left-click the tray icon | Opens the list without switching |
 | Right-click the tray icon | Hide devices, start with Windows, exit |
 
-The shortcut fires when the keys are released and only if no other key was pressed, so combinations such as Ctrl + Win + arrow are left alone.
-
 ## Troubleshooting
 
 - **An app does not follow the switch.** Set its output device to "Default". Some apps only check the default when they start or join a call.
-- **The shortcut does nothing in one window.** Windows hides key presses from normal programs while a program running as administrator has focus.
+- **The shortcut does nothing.** Another program may already use Ctrl + Win + A. AudioToggle shows a message at startup if so; clicking the tray icon still works.
 - **It stopped starting with Windows after being moved.** Run it from the new location and tick **Start with Windows** again.
 
 ## Uninstall
@@ -58,4 +56,4 @@ GitHub Actions then builds the program and publishes a release with the `.exe` a
 
 ## How it works
 
-Windows has no public API for changing the default audio device. Like other tools of this kind, this one uses the undocumented `IPolicyConfig` COM interface, which a future Windows update could change. A low-level keyboard hook detects Ctrl + Win, because the normal hotkey API does not support shortcuts made only of modifier keys. Key presses are not recorded or sent anywhere.
+Windows has no public API for changing the default audio device. Like other tools of this kind, this one uses the undocumented `IPolicyConfig` COM interface, which a future Windows update could change. The shortcut is registered with Windows through `RegisterHotKey`, so the program does not monitor the keyboard. The arrow, Enter and Esc keys are claimed only while the popup is open.
