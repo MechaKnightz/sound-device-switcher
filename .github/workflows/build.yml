@@ -1,0 +1,60 @@
+name: Build
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Build
+        shell: cmd
+        run: call build.cmd
+
+      - name: Check that the tag matches the program version
+        if: github.ref_type == 'tag'
+        shell: pwsh
+        run: |
+          $version = (Get-Item AudioToggle.exe).VersionInfo.FileVersion
+          if ("$env:GITHUB_REF_NAME.0" -ne "v$version") {
+            throw "Tag $env:GITHUB_REF_NAME does not match AssemblyVersion $version"
+          }
+
+      - name: Create checksum
+        shell: pwsh
+        run: |
+          $hash = (Get-FileHash AudioToggle.exe -Algorithm SHA256).Hash.ToLower()
+          "$hash  AudioToggle.exe" | Set-Content AudioToggle.exe.sha256
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: AudioToggle
+          path: |
+            AudioToggle.exe
+            AudioToggle.exe.sha256
+          if-no-files-found: error
+
+  release:
+    if: github.ref_type == 'tag'
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: AudioToggle
+
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: gh release create "$GITHUB_REF_NAME" AudioToggle.exe AudioToggle.exe.sha256 --verify-tag --generate-notes --title "$GITHUB_REF_NAME"
