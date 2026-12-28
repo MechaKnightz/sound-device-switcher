@@ -33,14 +33,25 @@ namespace AudioToggle
                 SetProcessDPIAware();
                 Application.EnableVisualStyles();
                 Application.SetCompatibleTextRenderingDefault(false);
+                Log.Write("Started");
+                Application.ThreadException += (s, e) =>
+                {
+                    Log.Write("Unexpected error: " + e.Exception);
+                    using (var dialog = new ThreadExceptionDialog(e.Exception))
+                        if (dialog.ShowDialog() == DialogResult.Abort) Application.Exit();
+                };
+                SystemEvents.DisplaySettingsChanged += delegate { Log.Write("Display settings changed"); };
 
                 using (var popup = new PopupForm())
                 using (var tray = new Tray(popup))
                 {
-                    if (!popup.RegisterShortcut())
+                    bool registered = popup.RegisterShortcut();
+                    Log.Write(registered ? "Shortcut registered" : "Shortcut is used by another program");
+                    if (!registered)
                         MessageBox.Show("Another program is already using Ctrl+Win+A, so the shortcut won't work.\n" +
                             "You can still click the tray icon to switch devices.", "AudioToggle");
                     Application.Run();
+                    Log.Write("Exited");
                 }
                 GC.KeepAlive(mutex);
             }
@@ -57,12 +68,15 @@ namespace AudioToggle
         public bool IsDefault;
         public bool IsFavorite;
         public int Order;     // position in the Windows device list
+
+        public string FullName { get { return Detail.Length > 0 ? Name + " (" + Detail + ")" : Name; } }
     }
 
     public static class Audio
     {
         const int Render = 0;
         const int StateActive = 1;
+        public const string UnknownName = "Unknown device";
 
         public static List<AudioDevice> GetOutputs()
         {
@@ -128,14 +142,14 @@ namespace AudioToggle
         static string GetFriendlyName(IMMDevice device)
         {
             IPropertyStore store;
-            if (device.OpenPropertyStore(0, out store) != 0) return "Unknown device";
+            if (device.OpenPropertyStore(0, out store) != 0) return UnknownName;
             var key = new PropertyKey { FormatId = new Guid("a45c254e-df1c-4efd-8020-67d146a850e0"), PropertyId = 14 };
             PropVariant value;
-            if (store.GetValue(ref key, out value) != 0) return "Unknown device";
+            if (store.GetValue(ref key, out value) != 0) return UnknownName;
             try
             {
                 const ushort VT_LPWSTR = 31;
-                return value.Type == VT_LPWSTR ? Marshal.PtrToStringUni(value.Pointer) : "Unknown device";
+                return value.Type == VT_LPWSTR ? Marshal.PtrToStringUni(value.Pointer) : UnknownName;
             }
             finally { PropVariantClear(ref value); }
         }
@@ -214,28 +228,45 @@ namespace AudioToggle
     static class Settings
     {
         const string RunKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
-        static readonly string Folder = Path.Combine(
+        public static readonly string Folder = Path.Combine(
             Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "AudioToggle");
         static readonly string HiddenFile = Path.Combine(Folder, "hidden-devices.txt");
         static readonly string FavoritesFile = Path.Combine(Folder, "favorite-devices.txt");
 
-        public static HashSet<string> LoadHidden() { return Load(HiddenFile); }
-        public static void ToggleHidden(string id) { Toggle(HiddenFile, id); }
-        public static HashSet<string> LoadFavorites() { return Load(FavoritesFile); }
-        public static void ToggleFavorite(string id) { Toggle(FavoritesFile, id); }
+        // Both return the IDs of the connected devices that are hidden or favorites.
+        public static HashSet<string> LoadHidden(List<AudioDevice> connected) { return Load(HiddenFile, connected); }
+        public static HashSet<string> LoadFavorites(List<AudioDevice> connected) { return Load(FavoritesFile, connected); }
+        public static void ToggleHidden(AudioDevice device, List<AudioDevice> connected) { Toggle(HiddenFile, device, connected); }
+        public static void ToggleFavorite(AudioDevice device, List<AudioDevice> connected) { Toggle(FavoritesFile, device, connected); }
 
-        static HashSet<string> Load(string file)
+        static HashSet<string> Load(string file, List<AudioDevice> connected)
         {
-            try { return new HashSet<string>(File.ReadAllLines(file)); }
-            catch (IOException) { return new HashSet<string>(); }
+            var saved = Read(file);
+            if (SavedDevice.UpdateNames(saved, connected))
+            {
+                try { Write(file, saved); }
+                catch (Exception ex) { Log.Write("Could not save device names: " + ex.Message); }
+            }
+            return SavedDevice.Match(saved, connected);
         }
 
-        static void Toggle(string file, string id)
+        static void Toggle(string file, AudioDevice device, List<AudioDevice> connected)
         {
-            var ids = Load(file);
-            if (!ids.Remove(id)) ids.Add(id);
+            var saved = Read(file);
+            SavedDevice.Toggle(saved, device, connected);
+            Write(file, saved);
+        }
+
+        static List<SavedDevice> Read(string file)
+        {
+            try { return File.ReadAllLines(file).Where(l => l.Length > 0).Select(SavedDevice.Parse).ToList(); }
+            catch (IOException) { return new List<SavedDevice>(); }
+        }
+
+        static void Write(string file, List<SavedDevice> saved)
+        {
             Directory.CreateDirectory(Folder);
-            File.WriteAllLines(file, ids);
+            File.WriteAllLines(file, saved.Select(d => d.ToString()));
         }
 
         static string RunCommand { get { return "\"" + Application.ExecutablePath + "\""; } }
@@ -255,6 +286,82 @@ namespace AudioToggle
                     else key.DeleteValue("AudioToggle", false);
                 }
             }
+        }
+    }
+
+    // Windows can give a device a new ID when it reconnects, for example a monitor that was
+    // powered off. The name is saved too, so the device is still recognized when that happens.
+    class SavedDevice
+    {
+        public string Id;
+        public string Name; // empty in files from version 1.1 until the device is next seen
+
+        public static SavedDevice Parse(string line)
+        {
+            var parts = line.Split(new[] { '\t' }, 2);
+            return new SavedDevice { Id = parts[0], Name = parts.Length > 1 ? parts[1] : "" };
+        }
+
+        public override string ToString() { return Name.Length > 0 ? Id + "\t" + Name : Id; }
+
+        public static bool UpdateNames(List<SavedDevice> saved, List<AudioDevice> connected)
+        {
+            bool changed = false;
+            foreach (var entry in saved)
+            {
+                var device = connected.Find(d => d.Id == entry.Id);
+                if (device == null || device.FullName == Audio.UnknownName || device.FullName == entry.Name) continue;
+                entry.Name = device.FullName;
+                changed = true;
+            }
+            return changed;
+        }
+
+        // An entry whose ID is gone stands for one connected device of the same name, if any is left.
+        public static HashSet<string> Match(List<SavedDevice> saved, List<AudioDevice> connected)
+        {
+            var ids = new HashSet<string>(saved.Select(e => e.Id).Where(id => connected.Any(d => d.Id == id)));
+            foreach (var entry in saved.Where(e => IsMissing(e, connected)))
+            {
+                var device = connected.Find(d => d.FullName == entry.Name && !ids.Contains(d.Id));
+                if (device != null) ids.Add(device.Id);
+            }
+            return ids;
+        }
+
+        public static void Toggle(List<SavedDevice> saved, AudioDevice device, List<AudioDevice> connected)
+        {
+            // Old IDs of the same device must go too, or they would match it again.
+            if (Match(saved, connected).Contains(device.Id))
+                saved.RemoveAll(e => e.Id == device.Id || (IsMissing(e, connected) && e.Name == device.FullName));
+            else
+                saved.Add(new SavedDevice { Id = device.Id, Name = device.FullName == Audio.UnknownName ? "" : device.FullName });
+        }
+
+        static bool IsMissing(SavedDevice entry, List<AudioDevice> connected)
+        {
+            return entry.Name.Length > 0 && !connected.Any(d => d.Id == entry.Id);
+        }
+    }
+
+    // ------------------------------------------------------------------ Log
+
+    // A small local file for troubleshooting. It starts over when it gets too big.
+    static class Log
+    {
+        const int MaxBytes = 256 * 1024;
+        static readonly string LogFile = Path.Combine(Settings.Folder, "log.txt");
+
+        public static void Write(string message)
+        {
+            try
+            {
+                Directory.CreateDirectory(Settings.Folder);
+                var info = new FileInfo(LogFile);
+                if (info.Exists && info.Length > MaxBytes) info.Delete();
+                File.AppendAllText(LogFile, DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss.fff") + "  " + message + Environment.NewLine);
+            }
+            catch (Exception) { } // logging must never break the program
         }
     }
 
@@ -283,6 +390,7 @@ namespace AudioToggle
         readonly Font starFont = new Font("Segoe MDL2 Assets", 12f);
         readonly float scale;
 
+        List<AudioDevice> connected = new List<AudioDevice>(); // including hidden ones
         List<AudioDevice> devices = new List<AudioDevice>();
         int selected;
         int favoriteCount; // favorites are always first in the list
@@ -372,6 +480,7 @@ namespace AudioToggle
         // Without: the first press opens the popup, and pressing again switches to the next device.
         public void OnHotkey()
         {
+            Log.Write("Shortcut pressed");
             bool wasOpen = isOpen;
             if (!wasOpen) Open();
             if (devices.Count == 0) return;
@@ -395,11 +504,11 @@ namespace AudioToggle
             error = null;
             try
             {
-                var all = Audio.GetOutputs();
-                var hidden = Settings.LoadHidden();
-                devices = all.Where(d => !hidden.Contains(d.Id)).ToList();
-                if (devices.Count == 0) devices = all;
-                var favorites = Settings.LoadFavorites();
+                connected = Audio.GetOutputs();
+                var hidden = Settings.LoadHidden(connected);
+                devices = connected.Where(d => !hidden.Contains(d.Id)).ToList();
+                if (devices.Count == 0) devices = connected.ToList();
+                var favorites = Settings.LoadFavorites(connected);
                 for (int i = 0; i < devices.Count; i++)
                 {
                     devices[i].Order = i;
@@ -410,6 +519,7 @@ namespace AudioToggle
             {
                 devices = new List<AudioDevice>();
                 error = ex.Message;
+                Log.Write("Could not list devices: " + ex);
             }
             Arrange();
             selected = Math.Max(0, devices.FindIndex(d => d.IsDefault));
@@ -424,6 +534,7 @@ namespace AudioToggle
             BorrowNavigationKeys(true);
             Invalidate();
             timer.Start();
+            Log.Write("Popup opened at " + Bounds + " with " + devices.Count + " devices, " + favoriteCount + " favorites");
         }
 
         // Puts favorites in their own section on top and sizes the window to fit.
@@ -471,8 +582,13 @@ namespace AudioToggle
                 Audio.SetDefault(devices[index].Id);
                 for (int i = 0; i < devices.Count; i++) devices[i].IsDefault = i == index;
                 error = null;
+                Log.Write("Switched to " + devices[index].FullName);
             }
-            catch (Exception ex) { error = ex.Message; }
+            catch (Exception ex)
+            {
+                error = ex.Message;
+                Log.Write("Could not switch to " + devices[index].FullName + ": " + ex);
+            }
             Invalidate();
             return error == null;
         }
@@ -482,7 +598,7 @@ namespace AudioToggle
             Touch();
             try
             {
-                Settings.ToggleFavorite(devices[index].Id);
+                Settings.ToggleFavorite(devices[index], connected);
                 var device = devices[index];
                 device.IsFavorite = !device.IsFavorite;
                 Arrange();
@@ -625,13 +741,13 @@ namespace AudioToggle
             menu.Items.Add(new ToolStripMenuItem("Show in popup:") { Enabled = false });
             try
             {
-                var hidden = Settings.LoadHidden();
-                foreach (var device in Audio.GetOutputs())
+                var connected = Audio.GetOutputs();
+                var hidden = Settings.LoadHidden(connected);
+                foreach (var output in connected)
                 {
-                    string id = device.Id;
-                    string label = device.Detail.Length > 0 ? device.Name + " (" + device.Detail + ")" : device.Name;
-                    var item = new ToolStripMenuItem(label.Replace("&", "&&")) { Checked = !hidden.Contains(id) };
-                    item.Click += delegate { Settings.ToggleHidden(id); };
+                    var device = output;
+                    var item = new ToolStripMenuItem(device.FullName.Replace("&", "&&")) { Checked = !hidden.Contains(device.Id) };
+                    item.Click += delegate { Settings.ToggleHidden(device, connected); };
                     menu.Items.Add(item);
                 }
             }

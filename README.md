@@ -32,11 +32,12 @@ The file is not code-signed, so Windows SmartScreen may warn about an unknown pu
 
 - **An app does not follow the switch.** Set its output device to "Default". Some apps only check the default when they start or join a call.
 - **The shortcut does nothing.** Another program may already use Ctrl + Win + A. AudioToggle shows a message at startup if so; clicking the tray icon still works.
+- **Something else goes wrong.** `%APPDATA%\AudioToggle\log.txt` records shortcut presses, device switches and errors. It stays on your PC.
 - **It stopped starting with Windows after being moved.** Run it from the new location and tick **Start with Windows** again.
 
 ## Uninstall
 
-Untick **Start with Windows**, choose **Exit** from the tray icon, then delete the `.exe` and the `%APPDATA%\AudioToggle` folder, which holds the favorites and hidden devices.
+Untick **Start with Windows**, choose **Exit** from the tray icon, then delete the `.exe` and the `%APPDATA%\AudioToggle` folder, which holds the favorites, hidden devices and log.
 
 ## Build
 
